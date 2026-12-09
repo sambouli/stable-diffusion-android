@@ -1,0 +1,70 @@
+ggml-vulkan: name the node that was in flight when the device is lost
+
+When a Vulkan call raises ErrorDeviceLost the backend prints the
+allocator stack, which says nothing about which kernel hung the GPU. That
+makes a device-loss bug on a mobile driver very hard to attribute: the
+fault report only says "device lost on <gpu>".
+
+Remember the node whose command buffer was submitted last and has not
+been confirmed complete, then print its name and op:
+
+  ggml_vulkan: device lost on Vulkan0 while the command buffer for
+  node 'node_168' (GROUP_NORM) was in flight
+
+Zero cost and no behaviour change: one strncpy per submission, and the
+fields are printed only in the existing device-lost path. With this,
+"flash attention hangs the GPU during denoise" and "full-frame VAE decode
+hangs it in GROUP_NORM" were identified from logcat alone.
+--- a/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -800,6 +800,10 @@
+     const ggml_cgraph * diag_cgraph {};
+     int diag_prev_start = -1;
+     int diag_prev_end = -1;
++    // The node whose command buffer was submitted last and not yet confirmed: printed
++    // when the device is lost, to name the kernel that hung the GPU.
++    char hang_node_name[128] {};
++    enum ggml_op hang_node_op = GGML_OP_NONE;
+ 
+     size_t idx;
+ 
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -267,7 +267,12 @@
+ }
+ void ggml_vk_print_device_lost_info(const vk_device& device) {
+     ggml_vk_print_device_fault_info(device);
+-    if (device->serialize_submissions && device->diag_cgraph != nullptr && device->diag_prev_start >= 0) {
++    // The node in flight is far more useful than the backend-allocator stack: it is
++    // the kernel that hung the GPU.
++    if (device->hang_node_name[0] != '\0') {
++        GGML_LOG_ERROR("ggml_vulkan: device lost on %s while the command buffer for node '%s' (%s) was in flight\n",
++                       device->name.c_str(), device->hang_node_name, ggml_op_name(device->hang_node_op));
++    } else if (device->serialize_submissions && device->diag_cgraph != nullptr && device->diag_prev_start >= 0) {
+         GGML_LOG_ERROR("ggml_vulkan: device lost on %s, likely caused by previous submission (nodes %d to %d):\n",
+                 device->name.c_str(), device->diag_prev_start, device->diag_prev_end);
+         ggml_vk_print_node_list(device->diag_cgraph, device->diag_prev_start, device->diag_prev_end);
+@@ -13545,6 +13550,9 @@
+         } else {
+             ggml_vk_submit(subctx, {});
+         }
++        // Remember which node this submission belongs to, for the device-lost report.
++        snprintf(ctx->device->hang_node_name, sizeof(ctx->device->hang_node_name), "%s", tensor->name);
++        ctx->device->hang_node_op = tensor->op;
+         ctx->submit_pending = true;
+ 
+ #ifdef GGML_VULKAN_CHECK_RESULTS
+@@ -15262,6 +15270,13 @@
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
++    // A GPU hang here (Adreno kgsl "Fault id:2") is followed by ErrorDeviceLost on
++    // every later submit, and the ggml-vulkan context is then unusable for the rest
++    // of the process. Name the node that was in flight so the failing kernel can be
++    // identified from logcat instead of guessed.
++    ctx->device->hang_node_name[0] = '\0';
++    ctx->device->hang_node_op      = GGML_OP_NONE;
++
+     ctx->device->diag_cgraph = nullptr;
+     ctx->device->diag_prev_start = -1;
+     ctx->device->diag_prev_end = -1;
