@@ -41,6 +41,43 @@ creating the context (`setenv()` in JNI init works):
 Suggested order of experimentation: correctness first with everything disabled,
 then re-enable one at a time and re-check both speed **and** output.
 
+## 2a. Two GPU hangs that are not OOM
+
+Both of these surface as `ErrorDeviceLost`, and once it fires that `VkDevice`
+is dead for the rest of the process — every later submit fails in ~0.2 s. If
+you see a run where picture 1 dies after 60 s and then everything fails
+instantly, you are looking at this, not at a memory problem.
+
+**Flash attention hangs the denoise graph.** The backend's probe picks flash
+when it benchmarks marginally faster (6.4 ms vs 5.6 ms on an Adreno 850), and
+the flash kernels then hang the GPU ~25 s into sampling:
+
+```
+kgsl-3d0: Fault id:2 and GX is ON with Curr GPU freq:... 
+ggml_vulkan: device lost on Vulkan0
+```
+
+Force flash off (`GGML_VK_DISABLE_...`-style, or the `flash_attn` context
+option). Sampling then completes every time; it costs ~2x wall time
+(83 s instead of 45 s at 512x512 / 4 steps on FLUX.2-klein Q4).
+
+**A full-frame VAE decode hangs it in `GROUP_NORM`.** With patch 0003 applied
+the log names the kernel:
+
+```
+ggml_vulkan: device lost on Vulkan0 while the command buffer for node
+'node_168' (GROUP_NORM) was in flight
+```
+
+Enable VAE tiling (256x256 px tiles); decode drops to ~9.6 s for 4 tiles and
+is visibly seam-free.
+
+**Diagnostic that makes this findable at all:** the engine logs through its own
+callback, which is not connected to logcat by default. Wire
+`sd_set_log_callback()` to `__android_log_print` before anything else, or you
+will be debugging a black box.
+
+
 ## 3. The OEM memory killer
 
 This cost more time than any GPU bug. RedMagic/ZTE ROMs run a process killer

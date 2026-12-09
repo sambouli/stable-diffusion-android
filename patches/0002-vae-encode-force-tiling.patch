@@ -1,0 +1,459 @@
+vae: allow forcing spatial tiling on encode, and log encode/decode timing
+
+A VAE encode had no memory-failure retry, unlike decode
+(prepare_vae_decode_retry_tiling only runs on the decode path). A
+full-frame encode of a 1 MP+ image needs one monolithic compute buffer;
+on a mobile GPU that allocation is either refused or takes minutes, the
+encode returns an empty tensor and the run dies as "VAE encode failed".
+Decode already had a tiling escape hatch, encode did not.
+
+Add VAEOptions::force_tiling and a vae_tiling_forced argument on
+vae_encode, so a caller can tile the encode without rewriting the tiling
+dict. The DGL templates pass it from their existing vae_tiling variable,
+so the switch that already governs decode now governs encode too.
+
+Also:
+
+- ExecutionEngine::discard_graph() released the compute workspace before
+  dropping the RunnerCache/GraphCutTensorCache entries. Those entries hold
+  tensors whose buffer belonged to the scheduler that had just been freed,
+  so the next graph's capture() read dangling memory. Release first, then
+  drop the entries.
+
+- Log VAE encode duration, whether it tiled, and the result shape; log
+  decode tile size. Both at WARN so a slow or failing VAE pass is visible
+  without a debug build.
+--- a/src/dgl/ops/vae.h
++++ b/src/dgl/ops/vae.h
+@@ -15,6 +15,16 @@
+         bool circular_x = false;
+         bool circular_y = false;
+         std::optional<sd::TilingConfig> tiling;
++        /**
++         * Force spatial tiling even when the requested config has it off.
++         *
++         * A full-frame VAE encode of a 1 MP+ image needs a monolithic compute
++         * buffer; on an Adreno that allocation can fail (or take minutes), and
++         * the encode then reports an empty tensor with no retry, which surfaces
++         * as "VAE encode failed" / "VAE did not return pixels". Unlike decode
++         * there is no automatic retry, so the caller opts in explicitly.
++         */
++        bool force_tiling = false;
+     };
+ 
+     Tensor<float> encode_vae(models::VAE& model, const Tensor<float>& pixels, const std::shared_ptr<RNG>& rng, bool posterior_mode, const VAEOptions& options);
+--- a/src/dgl/ops/vae.cpp
++++ b/src/dgl/ops/vae.cpp
+@@ -1,6 +1,8 @@
+ #include "dgl/ops/vae.h"
+ 
+ #include "core/image_tensor.h"
++#include "core/tensor.hpp"
++#include "core/util.h"
+ #include "dgl/models/circular_axes.h"
+ #include "dgl/models/vae.h"
+ 
+@@ -11,10 +13,12 @@
+         sd::TilingConfig previous_;
+ 
+     public:
+-        VAETilingScope(models::VAE& model, const VAEOptions& options)
++        VAETilingScope(models::VAE& model, const VAEOptions& options, bool force)
+             : model_(model), previous_(model.vae_tiling_params) {
+             if (options.tiling)
+                 model_.vae_tiling_params = *options.tiling;
++            if (force)
++                model_.vae_tiling_params.enabled = true;
+         }
+         ~VAETilingScope() { model_.vae_tiling_params = previous_; }
+     };
+@@ -23,7 +27,7 @@
+         models::Model::ExecutionScope scope(model);
+         scope.require_ready();
+         models::CircularAxesScope axes(model, options.circular_x, options.circular_y);
+-        VAETilingScope tiling(model, options);
++        VAETilingScope tiling(model, options, options.force_tiling);
+         if (pixels.empty() || (pixels.dim() != 4 && pixels.dim() != 5) || pixels.shape().back() != 1)
+             throw std::runtime_error("expected pixels with width, height, optional time, channels and batch");
+         const auto channels = pixels.shape()[pixels.dim() == 5 ? 3 : 2];
+@@ -31,7 +35,14 @@
+         if (channels != expected && ((expected != 3 && expected != 4) || channels == 2))
+             throw std::runtime_error("pixel channels do not match the VAE");
+         const auto adjusted = channels == expected ? Tensor<float>{} : sd::ensure_image_tensor_channels(pixels, expected);
++        const auto t0       = ggml_time_ms();
+         auto output         = model.encode_vae_latents(channels == expected ? pixels : adjusted, posterior_mode, rng);
++        // The encode is the step that faults on this GPU, so its duration and
++        // whether it actually tiled must be visible without a debug build.
++        LOG_WARN("vae encode: %.1fs tiled=%d forced=%d pixels=%lldx%lld -> %s", (ggml_time_ms() - t0) / 1000.0,
++                 (int)model.vae_tiling_params.enabled, (int)options.force_tiling,
++                 (long long)pixels.shape()[0], (long long)pixels.shape()[1],
++                 output.empty() ? "FAILED" : sd::tensor_shape_to_string(output.shape()).c_str());
+         if (output.empty())
+             throw std::runtime_error("VAE encode failed");
+         return output;
+@@ -41,7 +52,7 @@
+         models::Model::ExecutionScope scope(model);
+         scope.require_ready();
+         models::CircularAxesScope axes(model, options.circular_x, options.circular_y);
+-        VAETilingScope tiling(model, options);
++        VAETilingScope tiling(model, options, false);
+         model.validate_vae_latent(latent);
+         if (latent.dim() == 4 && latent.shape().back() > 1) {
+             Tensor<float> video;
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -986,9 +986,12 @@
+ 
+     void ExecutionEngine::discard_graph(ExecutionSession& session) {
+         GGML_ASSERT(!session.executing_);
++        // Free the workspace FIRST. The scheduler owns the buffers the cache
++        // entries live in, so freeing it before dropping the entries would
++        // destroy buffers those tensors still point at.
++        session.workspace_.release();
+         session.cache_.graph_end(false);
+         session.cut_cache_.clear();
+-        session.workspace_.release();
+         sync_residency(session);
+     }
+ 
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -335,6 +335,14 @@
+                 LOG_VERBOSE("VAE decode tile size: %dx%d pixels (%dx%d latent)",
+                             tile_size_w * scale_factor, tile_size_h * scale_factor, tile_size_w, tile_size_h);
+             }
++            // The decode is the other place the Adreno hangs (GROUP_NORM in flight).
++            // Its duration and tile size must be visible to tell a tiled decode from a
++            // full-frame one when a batch turns slow.
++            LOG_WARN("vae decode: starting tiled %dx%d px (latent %dx%d), %ld tiles",
++                     tile_size_w * scale_factor, tile_size_h * scale_factor,
++                     tile_size_w, tile_size_h,
++                     (long)((input.shape()[0] + tile_size_w - 1) / tile_size_w) *
++                         (long)((input.shape()[1] + tile_size_h - 1) / tile_size_h));
+             output = tiled_compute(
+                 input,
+                 n_threads,
+--- a/src/dgl/bindings/registration.cpp
++++ b/src/dgl/bindings/registration.cpp
+@@ -485,6 +485,10 @@
+         registry["vae_encode"] = make_operation(
+             {required("vae", Kind::VAE), required("pixels", Kind::Tensor), required("rng", Kind::Rng),
+              optional("tiling", Kind::Dict), optional("circular_x", Kind::Boolean, false), optional("circular_y", Kind::Boolean, false),
++             // Force spatial tiling even when `tiling.enabled` is false. The templates
++             // pass it from the vae_tiling variable, so a caller-level switch can make
++             // an encode tile without rewriting the tiling dict.
++             optional("vae_tiling_forced", Kind::Boolean, false),
+              choice("posterior", {"sample", "mode"}, "sample")},
+             {Kind::Tensor}, vae_encode);
+         registry["vae_decode"] = make_operation(
+--- a/src/dgl/bindings/components.cpp
++++ b/src/dgl/bindings/components.cpp
+@@ -156,6 +156,8 @@
+         options.circular_y = get_bool(args, "circular_y");
+         if (args.count("tiling"))
+             options.tiling = tiling_options(args.at("tiling").fields);
++        if (args.count("vae_tiling_forced"))
++            options.force_tiling = get_bool(args, "vae_tiling_forced");
+         return options;
+     }
+ 
+--- a/src/api/generation_program.cpp
++++ b/src/api/generation_program.cpp
+@@ -222,7 +222,7 @@
+                                                                                                       : method == EULER_A_SAMPLE_METHOD || method == DPMPP2S_A_SAMPLE_METHOD || method == ER_SDE_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD || method == DPMPP2M_SDE_SAMPLE_METHOD || method == DPMPP2M_SDE_BT_SAMPLE_METHOD ? 1.0
+                                                                                                                                                                                                                                                                                                                                           : 0.0;
+         auto values                  = components.values;
+-        values.update({{"prompt", text(image.prompt)}, {"negative_prompt", text(image.negative_prompt)}, {"seed", seed}, {"width", image.width}, {"height", image.height}, {"steps", image.sample_params.sample_steps}, {"cfg_scale", image.sample_params.guidance.txt_cfg}, {"method", sd_sample_method_name(method)}, {"scheduler", sd_scheduler_name(scheduler)}, {"eta", eta}, {"rng_type", sd_rng_type_name(settings.rng_type)}});
++        values.update({{"prompt", text(image.prompt)}, {"negative_prompt", text(image.negative_prompt)}, {"seed", seed}, {"width", image.width}, {"height", image.height}, {"steps", image.sample_params.sample_steps}, {"cfg_scale", image.sample_params.guidance.txt_cfg}, {"method", sd_sample_method_name(method)}, {"scheduler", sd_scheduler_name(scheduler)}, {"eta", eta}, {"rng_type", sd_rng_type_name(settings.rng_type)}, {"vae_tiling", nlohmann::json{{"enabled", image.vae_tiling_params.enabled}}}});
+         const auto vae_version = definition.traits.vae_format_override && !components.tae ? sd::vae::version_for_format(settings.vae_format, definition.version) : definition.version;
+         const int scale        = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
+         const int multiple     = scale * definition.geometry.diffusion_down_factor;
+--- a/src/api/templates/image.dgl
++++ b/src/api/templates/image.dgl
+@@ -16,7 +16,7 @@
+     encode_rng = make_rng(rng_type, seed = seed)
+ {% if flags.has_init %}
+     source = fit_canvas(input_image, width, height, mode = "nearest")
+-    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
++    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% else %}
+     image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
+ {% endif %}
+@@ -24,11 +24,11 @@
+ {% if flags.control_image %}
+     control_pixels = image::to_f32(fit_canvas(input_control, width, height, mode = "nearest"), channels = 3)
+ {% if flags.native_control %}
+-    control_latent = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}))
++    control_latent = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% else %}
+     control_model = controlnet::load(control_path{{control_options}})
+ {% if flags.z_control %}
+-    control_encoded = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}))
++    control_encoded = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     control_hint = tensor::pad(control_encoded, [0, 0, 0, 0, 0, 33 - tensor::shape(control_encoded)[2]])
+ {% endif %}
+ {% endif %}
+--- a/src/api/templates/image_edit.dgl
++++ b/src/api/templates/image_edit.dgl
+@@ -17,9 +17,9 @@
+ {% if flags.has_init %}
+     source = fit_canvas(input_image, width, height, mode = "nearest")
+ {% if flags.raw_reference %}
+-    image_base = vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng, posterior = "mode"{{vae_run_options}})
++    image_base = vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng, posterior = "mode"{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled)
+ {% else %}
+-    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
++    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% endif %}
+ {% else %}
+     image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
+@@ -39,11 +39,11 @@
+ {% if flags.control_image %}
+     control_pixels = image::to_f32(fit_canvas(input_control, width, height, mode = "nearest"), channels = 3)
+ {% if flags.native_control %}
+-    control_latent = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}))
++    control_latent = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% else %}
+     control_model = controlnet::load(control_path{{control_options}})
+ {% if flags.z_control %}
+-    control_encoded = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}))
++    control_encoded = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     control_hint = tensor::pad(control_encoded, [0, 0, 0, 0, 0, 33 - tensor::shape(control_encoded)[2]])
+ {% endif %}
+ {% endif %}
+--- a/src/api/templates/image_h3.dgl
++++ b/src/api/templates/image_h3.dgl
+@@ -16,7 +16,7 @@
+     encode_rng = make_rng(rng_type, seed = seed)
+ {% if flags.has_init %}
+     source = fit_canvas(input_image, width, height, mode = "nearest")
+-    image_encoded = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
++    image_encoded = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     image_base = tensor::reshape(image_encoded, latent_shape(vae, width = width, height = height))
+ {% else %}
+     image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
+--- a/src/api/templates/image_helpers.dgl
++++ b/src/api/templates/image_helpers.dgl
+@@ -38,7 +38,7 @@
+ {% else %}
+     pixels = tensor::interpolate(image, size = args.size, mode = args.mode)
+ {% endif %}
+-    encoded = vae_to_dit_latents(args.vae, vae_encode(args.vae, pixels, rng = args.rng{{vae_run_options}}))
++    encoded = vae_to_dit_latents(args.vae, vae_encode(args.vae, pixels, rng = args.rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     return tensor::unsqueeze(encoded, axis = 2)
+ }
+ {% endif %}
+--- a/src/api/templates/image_hires.dgl
++++ b/src/api/templates/image_hires.dgl
+@@ -36,7 +36,7 @@
+ {% if flags.hires_pixel_model %}
+     hires_image_base = tensor::affine(hires_resized, scale = 2, offset = -1)
+ {% else %}
+-    hires_encoded = {{from_vae}}(vae, vae_encode(vae, hires_resized, rng = hires_rng{{vae_run_options}}))
++    hires_encoded = {{from_vae}}(vae, vae_encode(vae, hires_resized, rng = hires_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% if flags.hires_h3_image %}
+     hires_image_base = tensor::reshape(hires_encoded, [math::floor(hires_target_width / hires_vae_scale), math::floor(hires_target_height / hires_vae_scale), 1, 24, 1])
+ {% elif flags.hires_sefi %}
+@@ -70,14 +70,14 @@
+ {% elif flags.native_control %}
+ {% if flags.control_image %}
+     hires_control_pixels = image::to_f32(fit_canvas(input_control, hires_target_width, hires_target_height, mode = "nearest"), channels = 3)
+-    hires_control_latent = {{from_vae}}(vae, vae_encode(vae, hires_control_pixels, rng = hires_rng{{vae_run_options}}))
++    hires_control_latent = {{from_vae}}(vae, vae_encode(vae, hires_control_pixels, rng = hires_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% else %}
+     hires_control_latent = tensor::zeros_like(hires_base)
+ {% endif %}
+ {% endif %}
+ {% if flags.z_control %}
+     hires_control_pixels = image::to_f32(fit_canvas(input_control, hires_target_width, hires_target_height, mode = "nearest"), channels = 3)
+-    hires_control_encoded = {{from_vae}}(vae, vae_encode(vae, hires_control_pixels, rng = hires_rng, posterior = "mode"{{vae_run_options}}))
++    hires_control_encoded = {{from_vae}}(vae, vae_encode(vae, hires_control_pixels, rng = hires_rng, posterior = "mode"{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     hires_control_hint = tensor::pad(hires_control_encoded, [0, 0, 0, 0, 0, 33 - tensor::shape(hires_control_encoded)[2]])
+     hires_controlled_positive = controlnet::apply(positive, control_model, hires_control_hint, strength = control_strength, type = {{control_type}})
+     hires_controlled_negative = controlnet::apply(negative, control_model, hires_control_hint, strength = control_strength, type = {{control_type}})
+--- a/src/api/templates/image_inpaint.dgl
++++ b/src/api/templates/image_inpaint.dgl
+@@ -16,7 +16,7 @@
+     encode_rng = make_rng(rng_type, seed = seed)
+ {% if flags.has_init %}
+     source = fit_canvas(input_image, width, height, mode = "nearest")
+-    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
++    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% else %}
+     image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
+ {% endif %}
+@@ -35,11 +35,11 @@
+ {% if flags.control_image %}
+     control_pixels = image::to_f32(fit_canvas(input_control, width, height, mode = "nearest"), channels = 3)
+ {% if flags.native_control %}
+-    control_latent = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}))
++    control_latent = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% else %}
+     control_model = controlnet::load(control_path{{control_options}})
+ {% if flags.z_control %}
+-    control_encoded = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}))
++    control_encoded = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     control_hint = tensor::pad(control_encoded, [0, 0, 0, 0, 0, 33 - tensor::shape(control_encoded)[2]])
+ {% endif %}
+ {% endif %}
+@@ -58,7 +58,7 @@
+     masked_latent = tensor::mul(base, tensor::affine(mask_latent, scale = -1, offset = 1))
+ {% elif flags.has_init %}
+     masked_pixels = tensor::lerp(image::to_f32(source, channels = {{channels}}), 0.5, mask_pixels)
+-    masked_latent = {{from_vae}}(vae, vae_encode(vae, masked_pixels, rng = encode_rng{{vae_run_options}}))
++    masked_latent = {{from_vae}}(vae, vae_encode(vae, masked_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% else %}
+     masked_latent = tensor::zeros_like(base)
+ {% endif %}
+--- a/src/api/templates/image_reference.dgl
++++ b/src/api/templates/image_reference.dgl
+@@ -7,11 +7,11 @@
+ {% endif %}
+ {% if encode %}
+ {% if flags.raw_reference %}
+-    {{latent}} = vae_encode(vae, {{name}}_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}})
++    {{latent}} = vae_encode(vae, {{name}}_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled)
+ {% elif augment %}
+-    {{latent}}_raw = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng{{vae_run_options}}))
++    {{latent}}_raw = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     {{latent}} = h3_image_reference_noise({{latent}}_raw, seed)
+ {% else %}
+-    {{latent}} = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng{{vae_run_options}}))
++    {{latent}} = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+ {% endif %}
+ {% endif %}
+--- a/src/api/templates/image_sefi.dgl
++++ b/src/api/templates/image_sefi.dgl
+@@ -16,7 +16,7 @@
+     encode_rng = make_rng(rng_type, seed = seed)
+ {% if flags.has_init %}
+     source = fit_canvas(input_image, width, height, mode = "nearest")
+-    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
++    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     base = tensor::pad(image_base, [0, 0, 0, 0, 16, 0])
+ {% else %}
+     base = tensor::zeros(latent_shape(vae, width = width, height = height))
+--- a/src/api/templates/video_hires.dgl
++++ b/src/api/templates/video_hires.dgl
+@@ -30,7 +30,7 @@
+     hires_video_mask = tensor::full([hires_video_shape[0], hires_video_shape[1], hires_video_shape[2], 1, 1], 1)
+ {% if flags.first %}
+     hires_first_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(first_frame, hires_width, hires_height, mode = "nearest"), channels = 3), axis = 2)
+-    hires_first_latent = vae_to_dit_latents(vae, vae_encode(vae, hires_first_pixels, rng = encode_rng{{vae_run_options}}))
++    hires_first_latent = vae_to_dit_latents(vae, vae_encode(vae, hires_first_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     hires_first = tensor::replace_slice(hires_video, hires_first_latent, axis = 2, start = 0)
+     hires_first_mask = tensor::index_fill(hires_video_mask, axis = 2, indices = [0], value = 0)
+ {% else %}
+@@ -39,7 +39,7 @@
+ {% endif %}
+ {% if flags.last %}
+     hires_last_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(last_frame, hires_width, hires_height, mode = "nearest"), channels = 3), axis = 2)
+-    hires_last_latent = vae_to_dit_latents(vae, vae_encode(vae, hires_last_pixels, rng = encode_rng{{vae_run_options}}))
++    hires_last_latent = vae_to_dit_latents(vae, vae_encode(vae, hires_last_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     hires_conditioned = tensor::concat([hires_first, hires_last_latent], axis = 2)
+     hires_condition_mask = tensor::concat([hires_first_mask, tensor::zeros([hires_video_shape[0], hires_video_shape[1], tensor::shape(hires_last_latent)[2], 1, 1])], axis = 2)
+     hires_positions = ltx::video_positions(hires_first, keyframe_latent_frames = tensor::shape(hires_last_latent)[2], keyframe_frame_index = hires_frames - 1, keyframe_pixel_frames = 1, fps = fps)
+--- a/src/api/templates/video_ltx.dgl
++++ b/src/api/templates/video_ltx.dgl
+@@ -25,7 +25,7 @@
+ {% if flags.conditioned %}
+     video_mask = tensor::full([video_shape[0], video_shape[1], video_shape[2], 1, 1], 1)
+ {% if flags.first %}
+-    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
++    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     video_first = tensor::replace_slice(video_base, first_latent, axis = 2, start = 0)
+     mask_first = tensor::index_fill(video_mask, axis = 2, indices = [0], value = 1 - strength)
+ {% else %}
+@@ -33,7 +33,7 @@
+     mask_first = video_mask
+ {% endif %}
+ {% if flags.last %}
+-    last_latent = vae_to_dit_latents(vae, vae_encode(vae, last_frame_pixels, rng = encode_rng{{vae_run_options}}))
++    last_latent = vae_to_dit_latents(vae, vae_encode(vae, last_frame_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     tail_mask = tensor::full([video_shape[0], video_shape[1], tensor::shape(last_latent)[2], 1, 1], 1 - strength)
+     video_conditioned = tensor::concat([video_first, last_latent], axis = 2)
+     mask_conditioned = tensor::concat([mask_first, tail_mask], axis = 2)
+--- a/src/api/templates/video_reference.dgl
++++ b/src/api/templates/video_reference.dgl
+@@ -6,6 +6,6 @@
+ {% elif resize_image %}
+     {{source}}_pixels = image::to_f32(tensor::interpolate({{source}}, size = [{{width}}, {{height}}], axes = [1, 2]), channels = 3)
+ {% endif %}
+-    {{name}}_raw = vae_to_dit_latents(vae, vae_encode(vae, {{pixels}}, rng = encode_rng{{vae_run_options}}))
++    {{name}}_raw = vae_to_dit_latents(vae, vae_encode(vae, {{pixels}}, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     {{name}} = h3_reference_noise({{name}}_raw, seed)
+ {% endif %}
+--- a/src/api/templates/video_wan.dgl
++++ b/src/api/templates/video_wan.dgl
+@@ -31,14 +31,14 @@
+ {% else %}
+     control_pixels = control_blank
+ {% endif %}
+-    inactive = vae_to_dit_latents(vae, vae_encode(vae, control_blank, rng = encode_rng{{vae_run_options}}))
+-    reactive = vae_to_dit_latents(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}))
++    inactive = vae_to_dit_latents(vae, vae_encode(vae, control_blank, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
++    reactive = vae_to_dit_latents(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     vace_shape = tensor::shape(inactive)
+     vace_channels = math::floor(width / vace_shape[0]) * math::floor(height / vace_shape[1])
+     vace_mask = tensor::full([vace_shape[0], vace_shape[1], vace_shape[2], vace_channels, 1], 1)
+     vace_video = tensor::concat([inactive, reactive], axis = 3)
+ {% if flags.first %}
+-    vace_reference = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
++    vace_reference = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     reference_context = tensor::concat([vace_reference, tensor::zeros_like(vace_reference)], axis = 3)
+     vace_pixels = tensor::concat([reference_context, vace_video], axis = 2)
+     vace_masks = tensor::pad(vace_mask, [0, 0, 0, 0, 1, 0])
+@@ -61,7 +61,7 @@
+ {% else %}
+     condition_pixels = condition_first
+ {% endif %}
+-    condition_latent = vae_to_dit_latents(vae, vae_encode(vae, condition_pixels, rng = encode_rng{{vae_run_options}}))
++    condition_latent = vae_to_dit_latents(vae, vae_encode(vae, condition_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     condition_shape = tensor::shape(condition_latent)
+     mask_blank = tensor::zeros([condition_shape[0], condition_shape[1], condition_shape[2], 4, 1])
+ {% if flags.first %}
+@@ -81,7 +81,7 @@
+     video_shape = tensor::shape(video_base)
+     mask_blank = tensor::full([video_shape[0], video_shape[1], video_shape[2], 1, 1], 1)
+ {% if flags.first %}
+-    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
++    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     base_first = tensor::replace_slice(video_base, first_latent, axis = 2, start = 0)
+     mask_first = tensor::index_fill(mask_blank, axis = 2, indices = [0], value = 0)
+ {% else %}
+@@ -89,7 +89,7 @@
+     mask_first = mask_blank
+ {% endif %}
+ {% if flags.last %}
+-    last_latent = vae_to_dit_latents(vae, vae_encode(vae, last_frame_pixels, rng = encode_rng{{vae_run_options}}))
++    last_latent = vae_to_dit_latents(vae, vae_encode(vae, last_frame_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     base = tensor::replace_slice(base_first, last_latent, axis = 2, start = video_shape[2] - 1)
+     video_mask = tensor::index_fill(mask_first, axis = 2, indices = [video_shape[2] - 1], value = 0)
+ {% else %}
+@@ -100,7 +100,7 @@
+     base = video_base
+ {% endif %}
+ {% if flags.s2v_reference %}
+-    reference_video = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
++    reference_video = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     reference_shape = tensor::shape(reference_video)
+     reference_latent = tensor::reshape(reference_video, reference_shape[:4])
+ {% endif %}
+@@ -114,7 +114,7 @@
+     concat_blank = tensor::zeros_like(video_base)
+     mask_blank = tensor::zeros([concat_shape[0], concat_shape[1], concat_shape[2], 1, 1])
+ {% if flags.first %}
+-    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
++    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     concat_first = tensor::replace_slice(concat_blank, first_latent[:, :, :1], axis = 2, start = 0)
+     mask_first = tensor::index_fill(mask_blank, axis = 2, indices = [0], value = 1)
+ {% else %}
+@@ -122,7 +122,7 @@
+     mask_first = mask_blank
+ {% endif %}
+ {% if flags.last %}
+-    last_latent = vae_to_dit_latents(vae, vae_encode(vae, last_frame_pixels, rng = encode_rng{{vae_run_options}}))
++    last_latent = vae_to_dit_latents(vae, vae_encode(vae, last_frame_pixels, rng = encode_rng{{vae_run_options}}, vae_tiling_forced = vae_tiling.enabled))
+     concat_latent = tensor::replace_slice(concat_first, last_latent[:, :, :1], axis = 2, start = concat_shape[2] - 1)
+     concat_mask = tensor::index_fill(mask_first, axis = 2, indices = [concat_shape[2] - 1], value = 1)
+ {% else %}

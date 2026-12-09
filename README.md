@@ -68,9 +68,18 @@ commits, so every build is reproducible:
 | `sdcpp/ggml/` | `leejet/ggml` (`sd.cpp` branch) | `eeda9ec48f` |
 
 Local changes live in `patches/` and are applied by the build script before
-configuration, keeping the submodule working trees pristine. There is exactly
-one: `ggml_vk_debug_enumerate()`, a pre-filter physical-device lister for
-diagnostics. It changes no inference behaviour.
+configuration, keeping the submodule working trees pristine:
+
+| Patch | Tree | What it does |
+| --- | --- | --- |
+| `0001-ggml-vulkan-debug-enumerate` | `ggml` | pre-filter physical-device lister for diagnostics; no inference change |
+| `0002-vae-encode-force-tiling` | `sdcpp` | lets the caller force spatial tiling on VAE **encode** (decode already had an OOM retry, encode did not), frees the compute workspace before dropping cache entries, and logs encode/decode timing |
+| `0003-ggml-vulkan-name-node-on-device-lost` | `ggml` | on `ErrorDeviceLost`, names the node whose command buffer was in flight instead of printing only the allocator stack |
+
+Patches 2 and 3 came out of tracking down two GPU hangs on an Adreno 850
+(flash attention during denoise, `GROUP_NORM` during a full-frame VAE decode).
+Both are diagnostics/robustness fixes rather than Adreno-specific hacks, so they
+are candidates for upstream; see `docs/adreno.md` for the findings.
 
 ## Adreno / Qualcomm
 
